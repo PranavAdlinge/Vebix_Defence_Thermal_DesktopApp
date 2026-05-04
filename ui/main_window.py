@@ -18,6 +18,8 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QStatusBar,
     QVBoxLayout,
@@ -80,6 +82,7 @@ class MainWindow(QMainWindow):
         content_layout.addWidget(self._chart, stretch=1)
 
         self._stats_panel = self._build_stats_panel()
+        self._stats_panel.setMaximumHeight(220)
         content_layout.addWidget(self._stats_panel)
 
         root.addWidget(content, stretch=1)
@@ -90,11 +93,19 @@ class MainWindow(QMainWindow):
         self.setStatusBar(status)
         self._set_status("Ready")
 
-    def _build_sidebar(self) -> QFrame:
-        sidebar = QFrame()
-        sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(260)
-        layout = QVBoxLayout(sidebar)
+    def _build_sidebar(self) -> QScrollArea:
+        # Scrollable container — fixed width, transparent so #Sidebar styles the inner frame
+        scroll = QScrollArea()
+        scroll.setObjectName("Sidebar")
+        scroll.setFixedWidth(260)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+
+        inner = QWidget()
+        inner.setObjectName("SidebarInner")
+        layout = QVBoxLayout(inner)
         layout.setContentsMargins(18, 18, 18, 18)
         layout.setSpacing(14)
 
@@ -193,7 +204,9 @@ class MainWindow(QMainWindow):
         hint.setObjectName("Hint")
         hint.setWordWrap(True)
         layout.addWidget(hint)
-        return sidebar
+
+        scroll.setWidget(inner)
+        return scroll
 
     def _build_toolbar(self) -> QFrame:
         toolbar = QFrame()
@@ -222,6 +235,8 @@ class MainWindow(QMainWindow):
         self._file_label = QLabel("No file loaded")
         self._file_label.setObjectName("FileLabel")
         self._file_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self._file_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._file_label.setMinimumWidth(60)
         layout.addWidget(self._file_label, stretch=1)
         return toolbar
 
@@ -502,6 +517,25 @@ class MainWindow(QMainWindow):
                 background: #ffffff;
                 border-right: 1px solid #d8e0ea;
             }
+            #SidebarInner {
+                background: #ffffff;
+            }
+            QScrollArea#Sidebar > QWidget > QWidget {
+                background: #ffffff;
+            }
+            QScrollBar:vertical {
+                background: #f1f5f9;
+                width: 6px;
+                border-radius: 3px;
+            }
+            QScrollBar::handle:vertical {
+                background: #cbd5e1;
+                border-radius: 3px;
+                min-height: 20px;
+            }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+                height: 0px;
+            }
             #AppTitle {
                 font-size: 24pt;
                 font-weight: 800;
@@ -587,3 +621,4 @@ class MainWindow(QMainWindow):
             }
             """
         )
+        
