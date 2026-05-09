@@ -3,12 +3,14 @@ from __future__ import annotations
 from pathlib import Path
 
 import pandas as pd
-from PySide6.QtCore import QThread, Qt
-from PySide6.QtGui import QCloseEvent, QDragEnterEvent, QDropEvent
+from PySide6.QtCore import QDateTime, QThread, Qt
+from PySide6.QtGui import QCloseEvent, QDragEnterEvent, QDropEvent, QIcon, QPixmap
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QDateTimeEdit,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
@@ -18,13 +20,16 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
-    QSpinBox,
+    QScrollArea,
+    QSizePolicy,
     QStatusBar,
     QVBoxLayout,
     QWidget,
 )
 
 from services.csv_loader import CsvLoaderWorker, CsvLoadResult, SENSOR_COUNT
+from services.serial_reader import DEFAULT_BAUD_RATE, SERIAL_PORTS, SerialReaderWorker
+from utils.resources import resource_path
 from utils.settings import AppSettings
 from widgets.chart_widget import ChartWidget, SENSOR_COLORS
 
@@ -32,7 +37,8 @@ from widgets.chart_widget import ChartWidget, SENSOR_COLORS
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("SensorDesk")
+        self.setWindowTitle("Vebix Automation")
+        self.setWindowIcon(QIcon(resource_path("assets/vebix_logo.ico")))
         self.setAcceptDrops(True)
 
         self._settings = AppSettings()
@@ -41,8 +47,12 @@ class MainWindow(QMainWindow):
         self._file_path = ""
         self._thread: QThread | None = None
         self._worker: CsvLoaderWorker | None = None
+        self._serial_thread: QThread | None = None
+        self._serial_worker: SerialReaderWorker | None = None
+        self._serial_source = ""
         self._mode = "combined"
-        self._syncing_sample_controls = False
+        self._syncing_time_controls = False
+        self._time_range_enabled = False
 
         self._sensor_checks: dict[str, QCheckBox] = {}
         self._stat_labels: dict[str, QLabel] = {}
@@ -79,6 +89,10 @@ class MainWindow(QMainWindow):
         self._chart.hoverChanged.connect(self._set_hover_text)
         content_layout.addWidget(self._chart, stretch=1)
 
+        self._range_toolbar = self._build_range_toolbar()
+        self._range_toolbar.setVisible(False)
+        content_layout.addWidget(self._range_toolbar)
+
         self._stats_panel = self._build_stats_panel()
         content_layout.addWidget(self._stats_panel)
 
@@ -90,18 +104,48 @@ class MainWindow(QMainWindow):
         self.setStatusBar(status)
         self._set_status("Ready")
 
-    def _build_sidebar(self) -> QFrame:
+    def _build_sidebar(self) -> QScrollArea:
+        scroll = QScrollArea()
+        scroll.setObjectName("SidebarScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll.setFixedWidth(336)
+        scroll.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
+
         sidebar = QFrame()
         sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(260)
+        sidebar.setFixedWidth(320)
+        sidebar.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Minimum)
         layout = QVBoxLayout(sidebar)
-        layout.setContentsMargins(18, 18, 18, 18)
-        layout.setSpacing(14)
+        layout.setContentsMargins(20, 18, 20, 14)
+        layout.setSpacing(10)
 
+        logo = QLabel()
+        logo.setObjectName("AppLogo")
+        logo.setFixedSize(40, 40)
+        logo_pixmap = QPixmap(resource_path("assets/vebix_logo.jpg"))
+        if not logo_pixmap.isNull():
+            logo.setPixmap(logo_pixmap.scaled(40, 40, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        brand = QLabel("Vebix Automation")
+        brand.setObjectName("AppBrand")
+        brand.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
         title = QLabel("SensorDesk")
         title.setObjectName("AppTitle")
-        subtitle = QLabel("Thermal CSV Monitor")
+        subtitle = QLabel("Thermal Sensor Monitor")
         subtitle.setObjectName("AppSubtitle")
+        brand.setMinimumHeight(20)
+        title.setMinimumHeight(42)
+        subtitle.setMinimumHeight(20)
+        title.setWordWrap(True)
+        brand_row = QHBoxLayout()
+        brand_row.setContentsMargins(0, 0, 0, 0)
+        brand_row.setSpacing(10)
+        brand_row.addWidget(logo)
+        brand_row.addWidget(brand, stretch=1)
+        layout.addLayout(brand_row)
         layout.addWidget(title)
         layout.addWidget(subtitle)
 
@@ -120,6 +164,34 @@ class MainWindow(QMainWindow):
             layout.addWidget(button)
 
         layout.addSpacing(8)
+        serial_title = QLabel("Serial Input")
+        serial_title.setObjectName("SectionTitle")
+        layout.addWidget(serial_title)
+
+        self._serial_port_combo = QComboBox()
+        self._serial_port_combo.addItems(SERIAL_PORTS)
+        default_port_index = self._serial_port_combo.findText("COM6")
+        self._serial_port_combo.setCurrentIndex(default_port_index if default_port_index >= 0 else 0)
+        self._serial_port_combo.setMinimumHeight(34)
+
+        baud_label = QLabel(f"Baud rate: {DEFAULT_BAUD_RATE}")
+        baud_label.setObjectName("FormLabel")
+
+        serial_row = QHBoxLayout()
+        self._start_serial_button = QPushButton("Start Serial")
+        self._stop_serial_button = QPushButton("Stop Serial")
+        self._start_serial_button.setMinimumHeight(34)
+        self._stop_serial_button.setMinimumHeight(34)
+        self._start_serial_button.clicked.connect(self._start_serial)
+        self._stop_serial_button.clicked.connect(self._stop_serial)
+        serial_row.addWidget(self._start_serial_button)
+        serial_row.addWidget(self._stop_serial_button)
+
+        layout.addWidget(self._serial_port_combo)
+        layout.addWidget(baud_label)
+        layout.addLayout(serial_row)
+
+        layout.addSpacing(8)
         sensor_title = QLabel("Sensors")
         sensor_title.setObjectName("SectionTitle")
         layout.addWidget(sensor_title)
@@ -134,46 +206,47 @@ class MainWindow(QMainWindow):
             layout.addWidget(check)
 
         row = QHBoxLayout()
-        select_all = QPushButton("Select All")
-        clear_all = QPushButton("Clear All")
+        select_all = QPushButton("Select All Sensors")
+        clear_all = QPushButton("Clear Sensors")
+        select_all.setMinimumHeight(34)
+        clear_all.setMinimumHeight(34)
         select_all.clicked.connect(lambda: self._set_all_sensors(True))
         clear_all.clicked.connect(lambda: self._set_all_sensors(False))
         row.addWidget(select_all)
         row.addWidget(clear_all)
         layout.addLayout(row)
 
-        layout.addSpacing(8)
-        config_title = QLabel("Acquisition Setup")
-        config_title.setObjectName("SectionTitle")
-        layout.addWidget(config_title)
+        layout.addSpacing(4)
 
-        self._subsystem_combo = QComboBox()
-        self._subsystem_combo.addItems(["Thermal Sensor Array", "Acquisition Board", "Cooling Loop", "Power Module"])
-        self._sample_rate_spin = QDoubleSpinBox()
-        self._sample_rate_spin.setRange(0.01, 1000.0)
-        self._sample_rate_spin.setDecimals(2)
-        self._sample_rate_spin.setSuffix(" Hz")
-        self._sample_rate_spin.setValue(1.0)
-        self._sample_period_spin = QSpinBox()
-        self._sample_period_spin.setRange(1, 600000)
-        self._sample_period_spin.setSuffix(" ms")
-        self._sample_period_spin.setValue(1000)
-        self._smoothing_spin = QSpinBox()
-        self._smoothing_spin.setRange(1, 100)
-        self._smoothing_spin.setSuffix(" samples")
-        self._smoothing_spin.setValue(1)
+        self._sample_rate_combo = QComboBox()
+        for label, interval_ms in (
+            ("1 Hz", 1000),
+            ("1 sample / 5 sec", 5000),
+            ("1 sample / 10 sec", 10000),
+            ("1 sample / 30 sec", 30000),
+            ("1 sample / min", 60000),
+            ("1 sample / 5 min", 300000),
+            ("1 sample / 15 min", 900000),
+            ("1 sample / hour", 3600000),
+        ):
+            self._sample_rate_combo.addItem(label, interval_ms)
         self._alarm_spin = QDoubleSpinBox()
         self._alarm_spin.setRange(-100.0, 500.0)
         self._alarm_spin.setDecimals(1)
         self._alarm_spin.setSuffix(" C")
         self._alarm_spin.setValue(75.0)
+        self._alarm_spin.setAccelerated(True)
         self._load_acquisition_settings()
 
+        self._sample_rate_combo.setMinimumWidth(180)
+        self._sample_rate_combo.setMinimumHeight(34)
+        for control in (self._alarm_spin,):
+            control.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.UpDownArrows)
+            control.setMinimumWidth(180)
+            control.setMinimumHeight(34)
+
         for label_text, control in (
-            ("Sub-system", self._subsystem_combo),
-            ("Sample rate", self._sample_rate_spin),
-            ("Sample period", self._sample_period_spin),
-            ("Smoothing", self._smoothing_spin),
+            ("Sample rate", self._sample_rate_combo),
             ("Alarm limit", self._alarm_spin),
         ):
             label = QLabel(label_text)
@@ -181,19 +254,47 @@ class MainWindow(QMainWindow):
             layout.addWidget(label)
             layout.addWidget(control)
 
-        self._sample_rate_spin.valueChanged.connect(self._sample_rate_changed)
-        self._sample_period_spin.valueChanged.connect(self._sample_period_changed)
-        self._smoothing_spin.valueChanged.connect(self._apply_acquisition_settings)
+        self._sample_rate_combo.currentIndexChanged.connect(self._apply_acquisition_settings)
         self._alarm_spin.valueChanged.connect(self._apply_acquisition_settings)
-        self._subsystem_combo.currentTextChanged.connect(self._apply_acquisition_settings)
 
         layout.addStretch(1)
+        scroll.setWidget(sidebar)
+        return scroll
 
-        hint = QLabel("Load a CSV, choose the active sensors, then adjust acquisition settings to inspect the processed data.")
-        hint.setObjectName("Hint")
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
-        return sidebar
+    def _build_range_toolbar(self) -> QFrame:
+        toolbar = QFrame()
+        toolbar.setObjectName("RangeToolbar")
+        toolbar.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        layout = QHBoxLayout(toolbar)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(8)
+
+        title = QLabel("Time Range")
+        title.setObjectName("SectionTitle")
+        self._start_time_edit = QDateTimeEdit()
+        self._end_time_edit = QDateTimeEdit()
+        for editor in (self._start_time_edit, self._end_time_edit):
+            editor.setDisplayFormat("yyyy-MM-dd HH:mm:ss")
+            editor.setCalendarPopup(True)
+            editor.setMinimumHeight(34)
+            editor.setMinimumWidth(190)
+
+        reset_button = QPushButton("Reset Range")
+        reset_button.setMinimumHeight(34)
+        reset_button.clicked.connect(self._reset_time_range)
+
+        self._start_time_edit.dateTimeChanged.connect(self._time_range_changed)
+        self._end_time_edit.dateTimeChanged.connect(self._time_range_changed)
+
+        layout.addWidget(title)
+        layout.addSpacing(12)
+        layout.addWidget(QLabel("Start"))
+        layout.addWidget(self._start_time_edit)
+        layout.addWidget(QLabel("End"))
+        layout.addWidget(self._end_time_edit)
+        layout.addWidget(reset_button)
+        layout.addStretch(1)
+        return toolbar
 
     def _build_toolbar(self) -> QFrame:
         toolbar = QFrame()
@@ -207,7 +308,6 @@ class MainWindow(QMainWindow):
         buttons = [
             ("Combined View", "combined"),
             ("Separate View", "separate"),
-            ("Compare Selected", "compare"),
         ]
         for label, mode in buttons:
             button = QPushButton(label)
@@ -254,17 +354,13 @@ class MainWindow(QMainWindow):
         return panel
 
     def _load_acquisition_settings(self) -> None:
-        self._subsystem_combo.setCurrentText(str(self._settings.value("acquisition/subsystem", "Thermal Sensor Array")))
-        self._sample_period_spin.setValue(int(self._settings.value("acquisition/sample_period_ms", 1000)))
-        self._sample_rate_spin.setValue(float(self._settings.value("acquisition/sample_rate_hz", 1.0)))
-        self._smoothing_spin.setValue(int(self._settings.value("acquisition/smoothing_samples", 1)))
+        interval_ms = int(self._settings.value("acquisition/sample_interval_ms", 1000))
+        index = self._sample_rate_combo.findData(interval_ms)
+        self._sample_rate_combo.setCurrentIndex(index if index >= 0 else 0)
         self._alarm_spin.setValue(float(self._settings.value("acquisition/alarm_limit_c", 75.0)))
 
     def _save_acquisition_settings(self) -> None:
-        self._settings.set_value("acquisition/subsystem", self._subsystem_combo.currentText())
-        self._settings.set_value("acquisition/sample_rate_hz", self._sample_rate_spin.value())
-        self._settings.set_value("acquisition/sample_period_ms", self._sample_period_spin.value())
-        self._settings.set_value("acquisition/smoothing_samples", self._smoothing_spin.value())
+        self._settings.set_value("acquisition/sample_interval_ms", self._sample_interval_ms())
         self._settings.set_value("acquisition/alarm_limit_c", self._alarm_spin.value())
 
     def _selected_sensors(self) -> list[str]:
@@ -273,23 +369,11 @@ class MainWindow(QMainWindow):
     def _set_mode(self, mode: str) -> None:
         self._mode = mode
         self._chart.set_mode(mode)
-        self._set_status("Separate view" if mode == "separate" else "Combined comparison view")
-
-    def _sample_rate_changed(self, value: float) -> None:
-        if self._syncing_sample_controls:
-            return
-        self._syncing_sample_controls = True
-        self._sample_period_spin.setValue(max(1, round(1000.0 / value)))
-        self._syncing_sample_controls = False
-        self._apply_acquisition_settings()
-
-    def _sample_period_changed(self, value: int) -> None:
-        if self._syncing_sample_controls:
-            return
-        self._syncing_sample_controls = True
-        self._sample_rate_spin.setValue(1000.0 / value)
-        self._syncing_sample_controls = False
-        self._apply_acquisition_settings()
+        messages = {
+            "combined": "Combined view",
+            "separate": "Separate view",
+        }
+        self._set_status(messages.get(mode, "View updated"))
 
     def _apply_acquisition_settings(self) -> None:
         if self._raw_data is None:
@@ -298,28 +382,84 @@ class MainWindow(QMainWindow):
         self._chart.set_data(self._data)
         self._chart.set_selected_sensors(self._selected_sensors())
         self._update_stats()
-        subsystem = self._subsystem_combo.currentText()
-        period_ms = self._sample_period_spin.value()
         rows = len(self._data) if self._data is not None else 0
-        self._set_status(f"{subsystem}: {rows:,} displayed rows at {self._sample_rate_spin.value():.2f} Hz ({period_ms} ms)")
+        self._set_status(f"{rows:,} displayed rows at {self._sample_rate_label()}")
 
     def _process_data(self, data: pd.DataFrame) -> pd.DataFrame:
         processed = data.copy()
-        sensor_columns = [f"Sensor {index}" for index in range(1, SENSOR_COUNT + 1)]
-        smoothing = self._smoothing_spin.value()
-        if smoothing > 1:
-            processed[sensor_columns] = processed[sensor_columns].rolling(window=smoothing, min_periods=1).mean()
+        if self._time_range_enabled:
+            start = self._qdatetime_to_timestamp(self._start_time_edit.dateTime())
+            end = self._qdatetime_to_timestamp(self._end_time_edit.dateTime())
+            processed = processed[(processed["timestamp"] >= start) & (processed["timestamp"] <= end)]
 
-        period_ms = self._sample_period_spin.value()
-        if period_ms > 1 and len(processed) > 1:
-            processed = (
-                processed.set_index("timestamp")
-                .resample(f"{period_ms}ms")
-                .mean(numeric_only=True)
-                .dropna(how="all")
-                .reset_index()
-            )
+        interval_ms = self._sample_interval_ms()
+        if interval_ms > 1 and len(processed) > 1:
+            start = processed["timestamp"].min()
+            elapsed_ms = (processed["timestamp"] - start).dt.total_seconds().mul(1000)
+            buckets = elapsed_ms.floordiv(interval_ms).astype("int64")
+            processed = processed.assign(
+                timestamp=start + pd.to_timedelta(buckets * interval_ms, unit="ms")
+            ).groupby("timestamp", as_index=False).mean(numeric_only=True)
         return processed
+
+    def _sample_interval_ms(self) -> int:
+        value = self._sample_rate_combo.currentData()
+        return int(value) if value is not None else 1000
+
+    def _sample_rate_label(self) -> str:
+        return self._sample_rate_combo.currentText()
+
+    def _time_range_changed(self) -> None:
+        if self._syncing_time_controls or self._raw_data is None:
+            return
+
+        start = self._start_time_edit.dateTime()
+        end = self._end_time_edit.dateTime()
+        if start > end:
+            sender = self.sender()
+            self._syncing_time_controls = True
+            if sender is self._start_time_edit:
+                self._end_time_edit.setDateTime(start)
+            else:
+                self._start_time_edit.setDateTime(end)
+            self._syncing_time_controls = False
+
+        self._apply_acquisition_settings()
+
+    def _reset_time_range(self) -> None:
+        if self._raw_data is None:
+            return
+        self._set_time_range_bounds(self._raw_data)
+        self._apply_acquisition_settings()
+
+    def _set_time_range_bounds(self, data: pd.DataFrame) -> None:
+        if data.empty:
+            return
+        self._sync_time_range_bounds(data, reset_selection=True)
+
+    def _sync_time_range_bounds(self, data: pd.DataFrame, reset_selection: bool) -> None:
+        if data.empty:
+            return
+        follow_start = self._start_time_edit.dateTime() == self._start_time_edit.minimumDateTime()
+        follow_end = self._end_time_edit.dateTime() == self._end_time_edit.maximumDateTime()
+        start = self._timestamp_to_qdatetime(data["timestamp"].min())
+        end = self._timestamp_to_qdatetime(data["timestamp"].max())
+        self._syncing_time_controls = True
+        for editor in (self._start_time_edit, self._end_time_edit):
+            editor.setMinimumDateTime(start)
+            editor.setMaximumDateTime(end)
+        if reset_selection or follow_start:
+            self._start_time_edit.setDateTime(start)
+        if reset_selection or follow_end:
+            self._end_time_edit.setDateTime(end)
+        self._syncing_time_controls = False
+
+    def _timestamp_to_qdatetime(self, value: pd.Timestamp) -> QDateTime:
+        stamp = pd.Timestamp(value)
+        return QDateTime.fromString(stamp.strftime("%Y-%m-%d %H:%M:%S"), "yyyy-MM-dd HH:mm:ss")
+
+    def _qdatetime_to_timestamp(self, value: QDateTime) -> pd.Timestamp:
+        return pd.Timestamp(value.toPython())
 
     def _selection_changed(self) -> None:
         selected = self._selected_sensors()
@@ -350,8 +490,10 @@ class MainWindow(QMainWindow):
 
     def _start_load(self, file_path: str) -> None:
         if self._thread is not None:
-            QMessageBox.information(self, "SensorDesk", "A CSV file is already loading.")
+            QMessageBox.information(self, "Vebix Automation", "A CSV file is already loading.")
             return
+        if self._serial_thread is not None:
+            self._stop_serial()
 
         self._set_busy(True)
         self._set_status(f"Loading {Path(file_path).name}...")
@@ -370,6 +512,10 @@ class MainWindow(QMainWindow):
 
     def _load_finished(self, result: CsvLoadResult) -> None:
         self._raw_data = result.data
+        self._serial_source = ""
+        self._time_range_enabled = True
+        self._range_toolbar.setVisible(True)
+        self._set_time_range_bounds(result.data)
         self._data = self._process_data(result.data)
         self._file_path = result.path
         self._settings.set_last_file(result.path)
@@ -379,7 +525,75 @@ class MainWindow(QMainWindow):
         self._chart.set_data(self._data)
         self._chart.set_selected_sensors(self._selected_sensors())
         self._update_stats()
-        self._set_status(f"Loaded {result.row_count:,} raw rows from {Path(result.path).name}; displaying {len(self._data):,} configured samples")
+        self._set_status(f"Loaded {result.row_count:,} raw rows from {Path(result.path).name}; displaying {len(self._data):,} samples at {self._sample_rate_label()}")
+
+    def _start_serial(self) -> None:
+        if self._thread is not None:
+            QMessageBox.information(self, "Serial Input", "Wait for the CSV file to finish loading first.")
+            return
+        if self._serial_thread is not None:
+            QMessageBox.information(self, "Serial Input", "Serial reading is already running.")
+            return
+
+        port = self._serial_port_combo.currentText()
+        sensor_columns = [f"Sensor {index}" for index in range(1, SENSOR_COUNT + 1)]
+        self._raw_data = pd.DataFrame(columns=["timestamp", *sensor_columns])
+        self._data = self._raw_data.copy()
+        self._file_path = ""
+        self._serial_source = f"{port} @ {DEFAULT_BAUD_RATE}"
+        self._time_range_enabled = False
+        self._range_toolbar.setVisible(False)
+        self._file_label.setText(self._serial_source)
+        self._chart.set_data(self._data)
+        self._chart.set_selected_sensors(self._selected_sensors())
+        self._update_stats()
+
+        self._serial_thread = QThread(self)
+        self._serial_worker = SerialReaderWorker(port, DEFAULT_BAUD_RATE)
+        self._serial_worker.moveToThread(self._serial_thread)
+        self._serial_thread.started.connect(self._serial_worker.run)
+        self._serial_worker.sample_received.connect(self._serial_sample_received)
+        self._serial_worker.failed.connect(self._serial_failed)
+        self._serial_worker.stopped.connect(self._serial_thread.quit)
+        self._serial_worker.stopped.connect(self._serial_worker.deleteLater)
+        self._serial_thread.finished.connect(self._serial_cleanup)
+        self._serial_thread.start()
+        self._update_action_state(False)
+        self._set_status(f"Reading serial data from {self._serial_source}")
+
+    def _stop_serial(self) -> None:
+        if self._serial_worker is not None:
+            self._serial_worker.stop()
+        elif self._serial_thread is not None:
+            self._serial_thread.quit()
+
+    def _serial_sample_received(self, sample: object) -> None:
+        if not isinstance(sample, dict):
+            return
+        row = pd.DataFrame([sample])
+        if self._raw_data is None or self._raw_data.empty:
+            self._raw_data = row
+            self._time_range_enabled = True
+            self._range_toolbar.setVisible(True)
+            self._set_time_range_bounds(self._raw_data)
+        else:
+            self._raw_data = pd.concat([self._raw_data, row], ignore_index=True)
+            self._sync_time_range_bounds(self._raw_data, reset_selection=False)
+        self._apply_acquisition_settings()
+        self._update_action_state(False)
+
+    def _serial_failed(self, message: str) -> None:
+        QMessageBox.warning(self, "Serial Input", message)
+        self._set_status("Serial input stopped")
+
+    def _serial_cleanup(self) -> None:
+        if self._serial_thread is not None:
+            self._serial_thread.deleteLater()
+        self._serial_worker = None
+        self._serial_thread = None
+        self._update_action_state(False)
+        if self._serial_source:
+            self._set_status(f"Stopped serial input from {self._serial_source}")
 
     def _load_failed(self, message: str) -> None:
         QMessageBox.warning(self, "Could not load CSV", message)
@@ -396,10 +610,14 @@ class MainWindow(QMainWindow):
         self._update_action_state(busy)
 
     def _update_action_state(self, busy: bool) -> None:
-        has_data = self._data is not None
+        has_data = self._data is not None and not self._data.empty
         has_reload_target = bool(self._file_path or self._settings.last_file())
-        self._load_button.setEnabled(not busy)
-        self._reload_button.setEnabled(not busy and has_reload_target)
+        serial_running = self._serial_thread is not None
+        self._load_button.setEnabled(not busy and not serial_running)
+        self._reload_button.setEnabled(not busy and not serial_running and has_reload_target)
+        self._serial_port_combo.setEnabled(not busy and not serial_running)
+        self._start_serial_button.setEnabled(not busy and not serial_running)
+        self._stop_serial_button.setEnabled(serial_running)
         self._export_png_button.setEnabled(not busy and has_data)
         self._export_csv_button.setEnabled(not busy and has_data)
 
@@ -428,8 +646,8 @@ class MainWindow(QMainWindow):
                 label.style().polish(label)
 
     def _export_png(self) -> None:
-        if self._data is None:
-            QMessageBox.information(self, "Export PNG", "Load a CSV file before exporting a chart.")
+        if self._data is None or self._data.empty:
+            QMessageBox.information(self, "Export PNG", "Load a CSV file or start serial input before exporting a chart.")
             return
         file_path, _ = QFileDialog.getSaveFileName(self, "Export Chart PNG", self._settings.last_folder(), "PNG image (*.png)")
         if not file_path:
@@ -443,14 +661,14 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Export PNG failed", str(exc))
 
     def _export_csv(self) -> None:
-        if self._data is None:
-            QMessageBox.information(self, "Export CSV", "Load a CSV file before exporting data.")
+        if self._data is None or self._data.empty:
+            QMessageBox.information(self, "Export CSV", "Load a CSV file or start serial input before exporting data.")
             return
         selected = self._selected_sensors()
         if not selected:
             QMessageBox.information(self, "Export CSV", "Select at least one sensor before exporting.")
             return
-        file_path, _ = QFileDialog.getSaveFileName(self, "Export Selected Sensor Data", self._settings.last_folder(), "CSV files (*.csv)")
+        file_path, _ = QFileDialog.getSaveFileName(self, "Export Sensor Data", self._settings.last_folder(), "CSV files (*.csv)")
         if not file_path:
             return
         if not file_path.lower().endswith(".csv"):
@@ -484,6 +702,10 @@ class MainWindow(QMainWindow):
                 return
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._stop_serial()
+        if self._serial_thread is not None:
+            self._serial_thread.quit()
+            self._serial_thread.wait(1500)
         self._settings.set_window_size(self.size())
         self._settings.set_window_state(self.saveState())
         self._save_acquisition_settings()
@@ -498,16 +720,40 @@ class MainWindow(QMainWindow):
                 font-family: "Segoe UI";
                 font-size: 10pt;
             }
-            #Sidebar {
+            #SidebarScroll {
                 background: #ffffff;
                 border-right: 1px solid #d8e0ea;
             }
+            #SidebarScroll QScrollBar:vertical {
+                background: #eef3f8;
+                width: 10px;
+                margin: 0px;
+            }
+            #SidebarScroll QScrollBar::handle:vertical {
+                background: #94a3b8;
+                border-radius: 5px;
+                min-height: 32px;
+            }
+            #SidebarScroll QScrollBar::add-line:vertical,
+            #SidebarScroll QScrollBar::sub-line:vertical {
+                height: 0px;
+            }
+            #Sidebar {
+                background: #ffffff;
+                border-right: 0px;
+            }
+            #AppBrand {
+                color: #0f5f8f;
+                font-size: 10pt;
+                font-weight: 800;
+                letter-spacing: 0px;
+            }
             #AppTitle {
-                font-size: 24pt;
+                font-size: 23pt;
                 font-weight: 800;
                 color: #0f3a5f;
             }
-            #AppSubtitle, #Hint, #FileLabel {
+            #AppSubtitle, #FileLabel {
                 color: #64748b;
             }
             #SectionTitle {
@@ -569,16 +815,21 @@ class MainWindow(QMainWindow):
                 color: #b91c1c;
                 font-weight: 800;
             }
-            QComboBox, QSpinBox, QDoubleSpinBox {
+            QComboBox, QDateTimeEdit, QDoubleSpinBox {
                 background: #ffffff;
                 border: 1px solid #cbd5e1;
                 border-radius: 7px;
                 color: #1e293b;
                 min-height: 30px;
-                padding: 4px 8px;
+                padding: 4px 24px 4px 8px;
             }
-            QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
+            QComboBox:focus, QDateTimeEdit:focus, QDoubleSpinBox:focus {
                 border-color: #0ea5e9;
+            }
+            #RangeToolbar {
+                background: #ffffff;
+                border: 1px solid #d8e0ea;
+                border-radius: 8px;
             }
             QStatusBar {
                 background: #ffffff;

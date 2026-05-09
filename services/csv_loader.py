@@ -51,6 +51,25 @@ def _looks_like_timestamp(column_name: object) -> bool:
     return token in {"timestamp", "time", "datetime", "date", "recordedat", "sampletime"}
 
 
+def _nil_as_zero(series: pd.Series) -> pd.Series:
+    cleaned = series.fillna(0)
+    tokens = cleaned.astype(str).str.strip().str.lower()
+    zero_tokens = {"", "nil", "nill", "none", "null", "na", "n/a", "nan", "-"}
+    return cleaned.mask(tokens.isin(zero_tokens), 0)
+
+
+def _timestamp_from_columns(frame: pd.DataFrame, columns: list[object]) -> pd.Series:
+    date_column = next((col for col in columns if _header_token(col) == "date"), None)
+    time_column = next((col for col in columns if _header_token(col) == "time"), None)
+
+    if date_column is not None and time_column is not None:
+        combined = frame[date_column].astype(str).str.strip() + " " + frame[time_column].astype(str).str.strip()
+        return pd.to_datetime(combined, errors="coerce", dayfirst=True)
+
+    timestamp_column = next((col for col in columns if _looks_like_timestamp(col)), columns[0])
+    return pd.to_datetime(frame[timestamp_column], errors="coerce", dayfirst=True)
+
+
 def _normalize_columns(frame: pd.DataFrame) -> pd.DataFrame:
     if frame.empty:
         raise CsvLoadError("The CSV file is empty.")
@@ -59,16 +78,24 @@ def _normalize_columns(frame: pd.DataFrame) -> pd.DataFrame:
     if len(columns) < SENSOR_COUNT + 1:
         raise CsvLoadError("The CSV must contain one timestamp column and six sensor columns.")
 
-    timestamp_column = next((col for col in columns if _looks_like_timestamp(col)), columns[0])
+    date_column = next((col for col in columns if _header_token(col) == "date"), None)
+    time_column = next((col for col in columns if _header_token(col) == "time"), None)
+    timestamp_columns = {col for col in (date_column, time_column) if col is not None}
+    if not timestamp_columns:
+        timestamp_column = next((col for col in columns if _looks_like_timestamp(col)), columns[0])
+        timestamp_columns.add(timestamp_column)
+
     sensor_map: dict[int, object] = {}
 
     for column in columns:
+        if column in timestamp_columns:
+            continue
         number = _sensor_number(column)
         if number is not None and number not in sensor_map:
             sensor_map[number] = column
 
     if len(sensor_map) < SENSOR_COUNT:
-        candidates = [col for col in columns if col != timestamp_column]
+        candidates = [col for col in columns if col not in timestamp_columns]
         if len(candidates) < SENSOR_COUNT:
             raise CsvLoadError("Could not find six sensor temperature columns.")
         sensor_map = {index + 1: candidates[index] for index in range(SENSOR_COUNT)}
@@ -78,12 +105,12 @@ def _normalize_columns(frame: pd.DataFrame) -> pd.DataFrame:
         raise CsvLoadError(f"Missing columns: {', '.join(missing)}.")
 
     normalized = pd.DataFrame()
-    normalized["timestamp"] = pd.to_datetime(frame[timestamp_column], errors="coerce")
+    normalized["timestamp"] = _timestamp_from_columns(frame, columns)
     if normalized["timestamp"].isna().all():
         raise CsvLoadError("The timestamp column could not be read as dates or times.")
 
     for index in range(1, SENSOR_COUNT + 1):
-        normalized[f"Sensor {index}"] = pd.to_numeric(frame[sensor_map[index]], errors="coerce")
+        normalized[f"Sensor {index}"] = pd.to_numeric(_nil_as_zero(frame[sensor_map[index]]), errors="coerce")
 
     normalized = normalized.dropna(subset=["timestamp"])
     if normalized.empty:

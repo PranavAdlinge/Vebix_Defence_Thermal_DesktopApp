@@ -7,7 +7,7 @@ from PySide6.QtCore import QByteArray, QSettings, QSize
 
 class AppSettings:
     def __init__(self) -> None:
-        self._settings = QSettings("SensorDesk", "SensorDesk")
+        self._settings = QSettings("Vebix Automation", "Vebix Automation")
 
     def window_size(self) -> QSize:
         value = self._settings.value("window/size")

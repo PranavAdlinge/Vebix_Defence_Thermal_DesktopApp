@@ -3,10 +3,13 @@ from PyInstaller.utils.hooks import collect_all
 
 datas = []
 binaries = []
-hiddenimports = ['pyqtgraph.exporters']
+hiddenimports = ['pyqtgraph.exporters', 'serial', 'serial.tools', 'serial.tools.list_ports']
+datas += [('assets/vebix_logo.jpg', 'assets'), ('assets/vebix_logo.ico', 'assets')]
 tmp_ret = collect_all('pyqtgraph')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('pandas')
+datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+tmp_ret = collect_all('serial')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 
 
@@ -44,4 +47,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon='assets/vebix_logo.ico',
 )

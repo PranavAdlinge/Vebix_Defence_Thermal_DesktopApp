@@ -7,7 +7,7 @@ import pandas as pd
 import pyqtgraph as pg
 import pyqtgraph.exporters
 from PySide6.QtCore import QPointF, Qt, Signal
-from PySide6.QtWidgets import QFrame, QVBoxLayout
+from PySide6.QtWidgets import QFrame, QSizePolicy, QVBoxLayout
 
 
 SENSOR_COLORS = {
@@ -56,6 +56,8 @@ class ChartWidget(QFrame):
     def __init__(self) -> None:
         super().__init__()
         self.setObjectName("ChartFrame")
+        self.setMinimumSize(0, 0)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
 
         self._data: pd.DataFrame | None = None
         self._mode = "combined"
@@ -122,6 +124,8 @@ class ChartWidget(QFrame):
     def _new_plot(self) -> pg.PlotWidget:
         axis = TimeAxisItem()
         plot = pg.PlotWidget(axisItems={"bottom": axis})
+        plot.setMinimumSize(0, 0)
+        plot.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
         plot.setMenuEnabled(False)
         plot.showGrid(x=True, y=True, alpha=0.28)
         plot.setMouseEnabled(x=True, y=True)
